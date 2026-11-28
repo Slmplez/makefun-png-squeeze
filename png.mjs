@@ -1,4 +1,5 @@
 import {optimize} from './optdeflate.mjs';
+import {optimize as optimizeRank} from './optdeflate-rank.mjs';
 // Standalone lossless RGBA8 PNG recompression; standard PNG filters, zlib stream.
 import {deflateSync,inflateSync,constants as z} from 'node:zlib';
 const SIG=Buffer.from([137,80,78,71,13,10,26,10]);
@@ -301,7 +302,10 @@ export function encode(input){
  }
  if(bestRaw&&bestSize<bestRaw.length*.80){
    try{
-     const stream=optimize(bestRaw,262144,true);
+     // Low-entropy streams benefit from longer-prefix match search; retain
+     // the bounded cheaper matcher for noisier streams and pressure margin.
+     const strategy=bestSize/bestRaw.length<.075?optimizeRank:optimize;
+     const stream=strategy(bestRaw,262144,true);
      keep(bestMode,bestRaw,stream);
    }catch{
      // The selected native stream remains exact and valid.
