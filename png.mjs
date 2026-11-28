@@ -304,7 +304,8 @@ export function encode(input){
    try{
      // Low-entropy streams benefit from longer-prefix match search; retain
      // the bounded cheaper matcher for noisier streams and pressure margin.
-     const strategy=bestSize/bestRaw.length<.075?optimizeRank:optimize;
+     const ratio=bestSize/bestRaw.length;
+     const strategy=ratio<.075||(bestMode.type===0&&ratio<.18)?optimizeRank:optimize;
      const stream=strategy(bestRaw,262144,true);
      keep(bestMode,bestRaw,stream);
    }catch{

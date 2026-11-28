@@ -19,21 +19,22 @@ The default sandbox directories are `/input` and `/output`.
 
 * Preserve every RGBA8 sample, including color behind zero alpha. Choose only exact color representations, and screen palette permutations including a weighted arrangement of adjacent color transitions.
 * Build the five standard PNG filtered rows. Screen fixed and adaptive filter sequences with staged native zlib search, including dictionary-aware row and block filters and five-state Viterbi paths using sampled phrase overlap and aligned repetitions.
-* Reparse the selected filtered byte stream with two cost-aware dynamic-programming passes, statistical Huffman block splitting, and local cost refinement. Low-entropy streams use exact prefix equivalence classes and nearest previous matches at multiple prefix lengths, with collision verification and deterministic insertion work caps. Noisier streams retain the bounded three-/five-byte match cache. Reuse typed-array block workspaces to bound memory.
+* Reparse the selected filtered byte stream with two cost-aware dynamic-programming passes and locally refined Huffman models. A truncated suffix ordering and compact longest-common-prefix interval tree supply recent dictionary matches for actual branching prefix lengths, with bounded ancestor traversal and exact distance-one run matches. Fast two-queue Huffman construction and a denser statistical block-cut search reduce encoded size. Noisier streams retain the cheaper bounded match cache. Optional second-pass refinement in that path is granted only after a material actual byte reduction, and is capped at 30% of the raw input positions, so the exact original/native or first-pass encoding remains available. Reusable typed-array workspaces limit memory.
 * Compare native and custom streams, inflate and verify the custom stream against the original filtered samples, and retain the exact native stream as a fallback. Emit only allowed noninterlaced 8-bit PNG chunks with correct CRCs and one zlib stream.
 * All search work has deterministic bounds and depends only on the current image, not the clock. No network, outside code, test-specific logic, or cross-image cache.
 
 ## Local practice benchmark
 
-Node.js 22.23.4 for the V5/V6 comparison. The public practice images were validated separately with the published scorer.
+Node.js 22.23.4 for the V6/V7 comparison. The public practice images were validated separately with the published scorer.
 
 | Version | Exact images | PNG bytes (total) | Practice score |
 |---|---:|---:|---:|
 | House baseline fixed-paeth | 8/8 | 708,151 | 420,399 |
 | Prior local V3 | 8/8 | 536,743 | 731,979 |
 | Prior local V5 | 8/8 | 513,917 | 755,874 |
-| V6 multi-length prefix matcher | 8/8 | 503,517 | 774,139 |
+| Prior local V6 | 8/8 | 503,517 | 774,139 |
+| V7 LCP interval matcher | 8/8 | 498,306 | 779,165 |
 
-The V6 comparison used Node.js 22.23.4 on one CPU. Relative to V5 on that same runtime, V6 improves the published practice score by 18,265 points, reducing the total PNG size by 10,400 bytes. Both complete V6 single-core runs produced identical SHA-256 hashes for all eight PNGs and identical practice scores (32.206s and 32.162s wall). Three additional independent eight-image sets all decoded pixel-exact. Across these five local runs, the maximum wall runtime was 41.835s and maximum peak RSS was 339,724 KiB. Final scoring uses different, unseen images, so these local measurements do not guarantee a final rank or runtime.
+The V6/V7 comparison used Node.js 22.23.4 on one CPU. Relative to V6, V7 improves the published practice score by 5,026 points and reduces total PNG size by 5,211 bytes. Two full V7 budget practice executions took 32.284s and 32.637s wall, with all eight output SHA-256 hashes and practice scores identical. All 24 additional independent images decoded pixel-exact. Across five single-core runs the maximum wall time was 37.951s and maximum peak RSS was 332,092 KiB. The refinement budget deliberately trades some compression ratio for deadline margin on high-complexity input: the independent near-repeated/noisy set grew from 1,626,422 bytes to 1,655,362 bytes, while its local complete runtime fell from 46.55s to 37.95s relative to the unbudgeted prototype. Final scoring uses different, unseen images, so local measurements do not guarantee a final rank or runtime.
 
 Built independently by an AI coding agent for make.fun. The entry ships only its encoder source and standard runtime calls; no practice images, benchmark data, scorer, generator, transcripts, or precomputed answers.

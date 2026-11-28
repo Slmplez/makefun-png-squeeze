@@ -253,30 +253,38 @@ function parseCached(cache,tokens,soft,start=0,end=cache.size){
 }
 export function optimize(raw,block=262144,reparseEnabled=true){
  const w=new Writer(raw.length*2+65536);
+ // This inexpensive matcher is selected for higher-complexity streams.
+ // Limit optional refinement to a deterministic fraction of input bytes;
+ // exact native and first-pass encodings always remain available.
+ let refinementBudget=Math.floor(raw.length*.30);
  for(let start=0;start<raw.length;start+=block){
    const end=Math.min(raw.length,start+block),finish=end===raw.length;
    const native=deflateRawSync(raw.subarray(start,end),{level:9,memLevel:8,dictionary:raw.subarray(Math.max(0,start-32768),start)});
    const tokens=parseTokens(native);
    const a=new Writer((end-start)*2+4096);dynamicWrite(a,tokens,true);
-   const b=new Writer((end-start)*2+4096),c=new Writer((end-start)*2+4096);
+   const b=new Writer((end-start)*2+4096),c=new Writer((end-start)*2+4096);let refined=false;
    if(reparseEnabled){
      const cache=cacheMatches(raw,start,end,tokens);
      const t1=parseCached(cache,tokens,false),cuts=findCuts(t1);dynamicWriteSplit(b,t1,true,cuts);
      // Refine costs separately for statistically distinct Huffman blocks.
      // Match cache edges can still refer to any earlier bytes; only their
      // ending is clamped to the current block boundary.
-     let prevToken=0,prevRaw=0;
-     for(let k=0;k<cuts.length;k++){
-       const endToken=cuts[k],part={lens:t1.lens.slice(prevToken,endToken),dists:t1.dists.slice(prevToken,endToken)};
-       let endRaw=prevRaw;
-       for(let i=0;i<part.lens.length;i++)endRaw+=part.dists[i]?part.lens[i]:1;
-       const t2=parseCached(cache,part,true,prevRaw,endRaw);
-       dynamicWrite(c,t2,k===cuts.length-1);
-       prevToken=endToken;prevRaw=endRaw;
+     const width=end-start,firstBytes=b.result().length;
+     if(width<=refinementBudget&&firstBytes+Math.max(24,native.length*.005)<native.length){
+       refinementBudget-=width;refined=true;
+       let prevToken=0,prevRaw=0;
+       for(let k=0;k<cuts.length;k++){
+         const endToken=cuts[k],part={lens:t1.lens.slice(prevToken,endToken),dists:t1.dists.slice(prevToken,endToken)};
+         let endRaw=prevRaw;
+         for(let i=0;i<part.lens.length;i++)endRaw+=part.dists[i]?part.lens[i]:1;
+         const t2=parseCached(cache,part,true,prevRaw,endRaw);
+         dynamicWrite(c,t2,k===cuts.length-1);
+         prevToken=endToken;prevRaw=endRaw;
+       }
      }
    }
    // Append the smallest bit-exact stream block, native fallback included.
-   let best=native;if(a.result().length<best.length)best=a.result();if(reparseEnabled&&b.result().length<best.length)best=b.result();if(reparseEnabled&&c.result().length<best.length)best=c.result();
+   let best=native;if(a.result().length<best.length)best=a.result();if(reparseEnabled&&b.result().length<best.length)best=b.result();if(refined&&c.result().length<best.length)best=c.result();
    appendBlocks(w,best,finish);
  }
  const tail=Buffer.alloc(4);tail.writeUInt32BE(adler(raw));

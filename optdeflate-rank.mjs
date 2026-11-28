@@ -35,14 +35,21 @@ function lengths(freq,limit){
  if(!id.length)id.push(0);
  if(id.length===1)id.push(id[0]===0?1:0);
  const weights=Array.from(freq),parent=new Int32Array(2*n+1);parent.fill(-1);
- const q=id.slice();for(const k of q)if(!weights[k])weights[k]=1;
- let next=n;
- // Tiny alphabets; simple min scans avoid heap allocation complexity.
- while(q.length>1){
-   let p=0;for(let k=1;k<q.length;k++)if(weights[q[k]]<weights[q[p]]||weights[q[k]]===weights[q[p]]&&q[k]<q[p])p=k;
-   const a=q[p];q[p]=q[q.length-1];q.pop();
-   p=0;for(let k=1;k<q.length;k++)if(weights[q[k]]<weights[q[p]]||weights[q[k]]===weights[q[p]]&&q[k]<q[p])p=k;
-   const b=q[p];q[p]=next;weights[next]=weights[a]+weights[b];parent[a]=parent[b]=next++;
+ const leaves=id.slice(),merged=[];
+ for(const k of leaves)if(!weights[k])weights[k]=1;
+ leaves.sort((a,b)=>weights[a]-weights[b]||a-b);
+ let lp=0,mp=0,next=n;
+ function take(){
+   if(lp>=leaves.length)return merged[mp++];
+   if(mp>=merged.length)return leaves[lp++];
+   const a=leaves[lp],b=merged[mp];
+   if(weights[a]<weights[b]||weights[a]===weights[b]&&a<b){lp++;return a;}
+   mp++;return b;
+ }
+ let remaining=leaves.length;
+ while(remaining>1){
+   const a=take(),b=take(),node=next++;
+   parent[a]=parent[b]=node;weights[node]=weights[a]+weights[b];merged.push(node);remaining--;
  }
  const cnt=new Int32Array(limit+1);let overflow=0;
  for(const k of id){let l=0,p=k;while(parent[p]>=0){p=parent[p];l++;}if(l>limit){l=limit;overflow++;}cnt[l]++;}
@@ -117,29 +124,44 @@ function dynamicBits(h){
  return bits;
 }
 function findCuts(tokens){
- const cuts=[];
- function split(start,end,depth){
-   const size=end-start;
-   if(depth===0||size<180){cuts.push(end);return;}
-   const whole=dynamicBits(rangeH(tokens,start,end));
-   let best=whole-48,cut=0;
-   const options=new Set();
-   for(const ratio of [.2,.35,.5,.65,.8])options.add(start+Math.floor(size*ratio));
-   // Candidate boundaries in uncompressed byte space as well as token space.
-   let bytes=0;for(let i=start;i<end;i++)bytes+=tokens.dists[i]?tokens.lens[i]:1;
-   let sofar=0,target=bytes*.25,step=target;
-   for(let i=start;i<end-1;i++){
-     sofar+=tokens.dists[i]?tokens.lens[i]:1;
-     if(sofar>=target){if(i+1-start>=60&&end-(i+1)>=60)options.add(i+1);target+=step;if(target>=bytes)break;}
-   }
-   for(const m of options){if(m-start<60||end-m<60)continue;
-     const score=dynamicBits(rangeH(tokens,start,m))+dynamicBits(rangeH(tokens,m,end));
-     if(score<best){best=score;cut=m;}
-   }
-   if(cut){split(start,cut,depth-1);split(cut,end,depth-1);}
-   else cuts.push(end);
+ const n=tokens.lens.length;if(n<180)return [n];
+ const set=new Set([0,n]);
+ for(let k=1;k<24;k++)set.add(Math.floor(n*k/24));
+ let bytes=0;for(let i=0;i<n;i++)bytes+=tokens.dists[i]?tokens.lens[i]:1;
+ let at=0,step=Math.max(4096,Math.floor(bytes/24)),target=step;
+ for(let i=0;i<n-1;i++){
+   at+=tokens.dists[i]?tokens.lens[i]:1;
+   if(at>=target){set.add(i+1);while(target<=at)target+=step;}
  }
- split(0,tokens.lens.length,2);return cuts;
+ const points=[...set].sort((a,b)=>a-b),m=points.length,H=316,pref=new Uint32Array(m*H),hist=new Uint32Array(H);
+ let p=0;
+ for(let j=0;j<m;j++){
+   while(p<points[j]){
+     const d=tokens.dists[p],l=tokens.lens[p];
+     if(!d)hist[l]++;else{hist[257+LS[l]]++;hist[286+DS[d]]++;}p++;
+   }
+   pref.set(hist,j*H);
+ }
+ const memo=new Float64Array(m*m);
+ function cost(a,b){
+   const key=a*m+b,c=memo[key];if(c)return c;
+   const lit=new Uint32Array(286),dist=new Uint32Array(30),x=a*H,y=b*H;
+   for(let i=0;i<286;i++)lit[i]=pref[y+i]-pref[x+i];
+   lit[256]=1;
+   for(let i=0;i<30;i++)dist[i]=pref[y+286+i]-pref[x+286+i];
+   const v=dynamicBits({lit,dist});memo[key]=v;return v;
+ }
+ const cuts=[];
+ function split(a,b,depth){
+   if(!depth||points[b]-points[a]<180){cuts.push(points[b]);return;}
+   let best=cost(a,b)-24,cut=-1;
+   for(let k=a+1;k<b;k++){
+     if(points[k]-points[a]<60||points[b]-points[k]<60)continue;
+     const v=cost(a,k)+cost(k,b);if(v<best){best=v;cut=k;}
+   }
+   if(cut<0)cuts.push(points[b]);else{split(a,cut,depth-1);split(cut,b,depth-1);}
+ }
+ split(0,m-1,4);return cuts;
 }
 function dynamicWriteSplit(w,tokens,final,cuts=findCuts(tokens)){
  let start=0;
@@ -151,7 +173,7 @@ function dynamicWriteSplit(w,tokens,final,cuts=findCuts(tokens)){
 // Match cache is independent of coding costs: both DP passes reuse exactly the
 // same valid candidate edges. Longer-prefix chains avoid wasting work on
 // abundant short matches. All matching and parsing loops have fixed caps.
-const WIDTH=10;
+const WIDTH=14;
 const CAND=Array.from({length:259},(_,l)=>{
   const out=new Set();function add(k){if(k>=3&&k<=l)out.add(k);}
   add(l);add(l-1);add(l-2);
@@ -171,105 +193,92 @@ function arena(ws,key,Type,length,clear=false){
  if(clear)out.fill(0);
  return out;
 }
-// Build exact equality classes of 1,2,4,...,256-byte prefixes by
-// collision-resolved pair interning. Lexicographic sorting is unnecessary
-// for the nearest-prefix match candidates.
-function prefixClasses(bytes,workspace){
- const n=bytes.length,levels=[],sizes=[];
- let rank=arena(workspace,"rank0",Uint32Array,n),classes=256;
- for(let i=0;i<n;i++)rank[i]=bytes[i]+1;
- levels.push(rank);sizes.push(classes);
- let cap=1;while(cap<2*n+1)cap*=2;
- const keyA=arena(workspace,"keyA",Uint32Array,cap),keyB=arena(workspace,"keyB",Uint32Array,cap),values=arena(workspace,"values",Uint32Array,cap),mask=cap-1;
- for(let step=1;step<256&&step<n;step*=2){
-   values.fill(0);
-   const out=arena(workspace,"rank"+levels.length,Uint32Array,n);let c=0,probeBudget=n*4;
+// Suffix order and compact LCP interval tree. The last visited occurrence
+// in an interval gives the nearest previous source for every branching
+// prefix length, rather than only a fixed list of sampled lengths.
+function suffixOrder(bytes,ws){
+ const n=bytes.length,sa=arena(ws,"sa",Int32Array,n),list=arena(ws,"sort",Int32Array,n),counts=arena(ws,"counts",Int32Array,Math.max(n+1,257),true);
+ let rank=arena(ws,"sRank0",Int32Array,n),classes=256;
+ for(let i=0;i<n;i++){rank[i]=bytes[i]+1;counts[rank[i]]++;}
+ let sum=0;for(let r=0;r<=classes;r++){const c=counts[r];counts[r]=sum;sum+=c;}
+ for(let i=0;i<n;i++)sa[counts[rank[i]]++]=i;
+ const levels=[rank];let level=1;
+ for(let step=1;step<512&&step<n;step*=2){
+   let p=0;for(let i=Math.max(0,n-step);i<n;i++)list[p++]=i;
+   for(let j=0;j<n;j++)if(sa[j]>=step)list[p++]=sa[j]-step;
+   counts.fill(0,0,classes+1);
+   for(let i=0;i<n;i++)counts[rank[list[i]]]++;
+   let at=0;for(let r=0;r<=classes;r++){const c=counts[r];counts[r]=at;at+=c;}
+   for(let i=0;i<n;i++){const v=list[i];sa[counts[rank[v]]++]=v;}
+   const next=arena(ws,"sRank"+level++,Int32Array,n);let c=0,lastA=-1,lastB=-1;
    for(let i=0;i<n;i++){
-     const a=rank[i],b=i+step<n?rank[i+step]:0;
-     let h=(Math.imul(a,0x9e3779b1)^Math.imul(b,0x85ebca6b))&mask;
-     while(values[h]&&(keyA[h]!==a||keyB[h]!==b)){
-       if(--probeBudget<0)throw Error('prefix-class insertion work cap');
-       h=(h+1)&mask;
-     }
-     if(!values[h]){keyA[h]=a;keyB[h]=b;values[h]=++c;}
-     out[i]=values[h];
+     const v=sa[i],a=rank[v],b=v+step<n?rank[v+step]:0;
+     if(a!==lastA||b!==lastB){c++;lastA=a;lastB=b;}next[v]=c;
    }
-   rank=out;classes=c;levels.push(rank);sizes.push(c);
-   if(c===n)break;
+   rank=next;classes=c;if(step*2<=256)levels.push(rank);
+   if(classes===n)break;
  }
- return {levels,sizes};
+ return {sa,levels};
 }
-function cacheMatches(raw,start,end,tokens,workspace){
+function cacheMatches(raw,start,end,tokens,ws){
  const size=end-start,base=Math.max(0,start-32768),n=end-base,b=raw.subarray(base,end),offset=start-base;
- const known=arena(workspace,"known",Uint16Array,size,true),remain=arena(workspace,"remain",Uint16Array,size,true);
+ const known=arena(ws,"known",Uint16Array,size,true),remain=arena(ws,"remain",Uint16Array,size,true);
  for(let k=0,p=0;k<tokens.lens.length;k++){
    const d=tokens.dists[k],l=tokens.lens[k];if(!d){p++;continue;}
    for(let i=0;i<l;i++){known[p+i]=d;remain[p+i]=l-i;}p+=l;
  }
- const {levels,sizes}=prefixClasses(b,workspace);
+ const {sa,levels}=suffixOrder(b,ws);
  function lcp(i,j,max,initial=0){
    let l=Math.min(max,initial);
    for(let k=levels.length-1;k>=0;k--){
-     const step=1<<k;
-     if(l+step<=max&&levels[k][i+l]===levels[k][j+l])l+=step;
+     const step=1<<k;if(l+step<=max&&levels[k][i+l]===levels[k][j+l])l+=step;
    }
-   // If ranks became unique early there is no longer match. A 256-byte
-   // maximum rank can be combined with its next 1- or 2-byte ranks.
    return l;
  }
- // For each useful prefix length, retain its nearest previous source.
- // Power-of-two lengths use exact classes; intermediate lengths use the
- // overlapping prefix/suffix class pair and explicitly verify collisions.
- const schedule=[3,4,6,8,12,16,24,32,48,64,96,128,160,192,224,240,256,258];
- const descriptors=schedule.filter(len=>len<=n).map(len=>{
-   const k=Math.min(levels.length-1,31-Math.clz32(len)),step=1<<k;
-   return {len,k,step,table:arena(workspace,"table"+len,Int32Array,len===step?sizes[k]+1:1<<17,true)};
- }).filter(q=>q.len<=q.step*2);
- const dl=arena(workspace,"dl",Uint16Array,size*WIDTH),ll=arena(workspace,"ll",Uint16Array,size*WIDTH),cnt=arena(workspace,"cnt",Uint8Array,size,true);
- const hits=new Int32Array(descriptors.length),hitLengths=new Uint16Array(descriptors.length);
- const runs=arena(workspace,"runs",Uint16Array,n+1);runs[n]=0;for(let i=n-1;i>=0;i--)runs[i]=b[i]===b[i+1]?Math.min(258,runs[i+1]+1):1;
+ const parent=arena(ws,"parent",Int32Array,2*n+1),depth=arena(ws,"depth",Uint16Array,2*n+1),last=arena(ws,"last",Int32Array,2*n+1,true);
+ const root=n,stack=new Int32Array(260);stack[0]=root;parent[root]=-1;depth[root]=0;
+ let top=0,nextNode=n+1;parent[sa[0]]=root;
+ for(let k=1;k<n;k++){
+   const i=sa[k-1],j=sa[k],bound=Math.min(258,n-Math.max(i,j));
+   const len=b[i]===b[j]?lcp(i,j,bound):0;
+   let child=i;
+   while(top>0&&depth[stack[top]]>len)child=stack[top--];
+   if(depth[stack[top]]<len){
+     const node=nextNode++;depth[node]=len;parent[node]=stack[top];parent[child]=node;stack[++top]=node;
+   }
+   parent[j]=stack[top];
+ }
+ const runs=arena(ws,"runs",Uint16Array,n+1);runs[n]=0;
+ for(let i=n-1;i>=0;i--)runs[i]=b[i]===b[i+1]?Math.min(258,runs[i+1]+1):1;
+ const dl=arena(ws,"dl",Uint16Array,size*WIDTH),ll=arena(ws,"ll",Uint16Array,size*WIDTH),cnt=arena(ws,"cnt",Uint8Array,size,true);
  for(let i=0;i<n;i++){
    const p=i-offset,max=Math.min(258,n-i),at=p*WIDTH;
-   if(p>=0&&max===258&&runs[i]===258&&i&&b[i]===b[i-1]&&(i&7)!==0){dl[at]=1;ll[at]=258;cnt[p]=1;continue;}
-   let hn=0,prior=-2;
-   for(const q of descriptors){
-     if(i+q.len>n)break;
-     const ar=levels[q.k],a=ar[i];
-     let j;
-     if(q.len===q.step){j=q.table[a]-1;q.table[a]=i+1;}
-     else{
-       const z=ar[i+q.len-q.step],slot=(Math.imul(a,0x9e3779b1)^Math.imul(z,0x85ebca6b))>>>15;
-       j=q.table[slot]-1;q.table[slot]=i+1;
-       if(j>=0&&(ar[j]!==a||ar[j+q.len-q.step]!==z))j=-1;
-     }
-     if(p>=0&&j>=0&&i-j<=32768){
-       if(j===prior){hitLengths[hn-1]=q.len;}
-       else{hits[hn]=j;hitLengths[hn++]=q.len;prior=j;}
-     }
-   }
-   if(p<0||max<3)continue;
+   const pure=max===258&&runs[i]===258&&i&&b[i]===b[i-1];
+   if(p>=0&&pure&&(i&7)!==0){dl[at]=1;ll[at]=258;cnt[p]=1;continue;}
    let count=0;
    function add(d,l){
-     if(d<1||d>32768||l<3)return;
+     if(p<0||d<1||d>32768||l<3)return;
      const cls=DS[d];
      for(let k=0;k<count;k++){
        if(dl[at+k]===d||DS[dl[at+k]]===cls){
-         if(l>ll[at+k]){dl[at+k]=d;ll[at+k]=l;}
-         return;
+         if(l>ll[at+k]){dl[at+k]=d;ll[at+k]=l;}return;
        }
      }
      if(count<WIDTH){dl[at+count]=d;ll[at+count]=l;count++;}
    }
-   const d=known[p];if(d)add(d,lcp(i,i-d,max,remain[p]));
-   if(i&&b[i]===b[i-1]&&b[i+1]===b[i]&&b[i+2]===b[i]){
-     const l=lcp(i,i-1,max,3);add(1,l);if(l===max){cnt[p]=count;continue;}
+   if(p>=0&&max>=3){
+     const d=known[p];if(d)add(d,lcp(i,i-d,max,remain[p]));
+     if(i&&b[i]===b[i-1]&&runs[i]>=3)add(1,Math.min(max,runs[i]));
    }
-   for(let k=hn-1;k>=0;k--){
-     const j=hits[k],hint=hitLengths[k],dist=i-j;
-     let seen=false;for(let q=0;q<count;q++)if(dl[at+q]===dist){seen=true;break;}
-     if(!seen)add(dist,lcp(i,j,max,hint));
+   let prev=-1,node=parent[i],steps=0;
+   // Branching-prefix traversal has a deterministic cap; sparse pure-run
+   // updates preserve the exact maximal distance-one candidate.
+   while(node>=0&&depth[node]>=3&&steps++<32){
+     const j=last[node]-1;last[node]=i+1;
+     if(j>=0&&i-j<=32768&&j!==prev){add(i-j,Math.min(depth[node],max));prev=j;}
+     node=parent[node];
    }
-   cnt[p]=count;
+   if(p>=0)cnt[p]=count;
  }
  return {size,b,offset,dl,ll,cnt};
 }
