@@ -87,12 +87,65 @@ function rle(lens){
  }
  return seq;
 }
-function dynamicWrite(w,tokens,final){
- const {lit,dist}=histogram(tokens),ll=lengths(lit,15),dl=lengths(dist,15),lc=codes(ll),dc=codes(dl);
- let nl=286;while(nl>257&&!ll[nl-1])nl--;let nd=30;while(nd>1&&!dl[nd-1])nd--;
+// Adjacent code-length runs lower dynamic header cost. Try a
+// count-shaped tree without altering the real histogram used to price
+// payload bits. A second family admits short zero holes as virtual
+// leaves; these symbols are never emitted and all true codes remain valid.
+function shapedFrequency(freq,fill){
+ const a=freq.slice();
+ if(fill)for(let i=1;i+1<a.length;){
+   if(a[i]){i++;continue;}
+   let j=i;while(j<a.length&&!a[j])j++;
+   if(j<a.length&&j-i<=2&&a[i-1]<=8&&a[j]<=8)for(let k=i;k<j;k++)a[k]=1;
+   i=j;
+ }
+ for(let i=0;i<a.length;){
+   if(!a[i]){i++;continue;}
+   let j=i+1,min=a[i],max=a[i],sum=a[i];
+   while(j<a.length&&a[j]){
+     const lo=Math.min(min,a[j]),hi=Math.max(max,a[j]);
+     if(hi>Math.max(lo+2,lo*1.6))break;
+     min=lo;max=hi;sum+=a[j++];
+   }
+   if(j-i>=3){const weight=Math.max(1,Math.round(sum/(j-i)));for(let k=i;k<j;k++)a[k]=weight;}
+   i=j;
+ }
+ return a;
+}
+function treePlan(lit,dist,ll,dl){
+ let nl=286;while(nl>257&&!ll[nl-1])nl--;
+ let nd=30;while(nd>1&&!dl[nd-1])nd--;
  const seq=rle([...ll.subarray(0,nl),...dl.subarray(0,nd)]),cf=new Uint32Array(19);
- for(const [s]of seq)cf[s]++;
- const cl=lengths(cf,7),cc=codes(cl);let nc=19;while(nc>4&&!cl[CO[nc-1]])nc--;
+ for(const [s] of seq)cf[s]++;
+ const cl=lengths(cf,7);let nc=19;while(nc>4&&!cl[CO[nc-1]])nc--;
+ let bits=3+14+nc*3;
+ for(const [s,,k] of seq)bits+=cl[s]+k;
+ for(let i=0;i<286;i++)if(lit[i])bits+=lit[i]*(ll[i]+(i>=257?LEX[i-257]:0));
+ for(let i=0;i<30;i++)if(dist[i])bits+=dist[i]*(dl[i]+DEX[i]);
+ return {ll,dl,nl,nd,seq,cl,nc,bits};
+}
+function selectTree(lit,dist){
+ const ll=lengths(lit,15),dl=lengths(dist,15);
+ let best=treePlan(lit,dist,ll,dl);
+ // Evaluate alternate shape only for the alphabets that have enough
+ // active neighbors to benefit, not for an already homogeneous tiny tree.
+ for(const fill of [false,true]){
+   const l=lengths(shapedFrequency(lit,fill),15),d=lengths(shapedFrequency(dist,fill),15);
+   const lChange=l.some((x,i)=>x!==ll[i]),dChange=d.some((x,i)=>x!==dl[i]);
+   const candidates=[];
+   if(lChange)candidates.push([l,dl]);
+   if(dChange)candidates.push([ll,d]);
+   if(lChange&&dChange)candidates.push([l,d]);
+   for(const [x,y] of candidates){
+     const p=treePlan(lit,dist,x,y);
+     if(p.bits<best.bits)best=p;
+   }
+ }
+ return best;
+}
+function dynamicWrite(w,tokens,final){
+ const {lit,dist}=histogram(tokens),{ll,dl,nl,nd,seq,cl,nc}=selectTree(lit,dist);
+ const lc=codes(ll),dc=codes(dl),cc=codes(cl);
  w.write(final?1:0,1);w.write(2,2);w.write(nl-257,5);w.write(nd-1,5);w.write(nc-4,4);
  for(let i=0;i<nc;i++)w.write(cl[CO[i]],3);
  for(const [s,b,k]of seq){w.write(cc[s],cl[s]);if(k)w.write(b,k);}
@@ -122,6 +175,70 @@ function dynamicBits(h){
  for(let i=0;i<286;i++)if(lit[i])bits+=lit[i]*(ll[i]+(i>=257?LEX[i-257]:0));
  for(let i=0;i<30;i++)if(dist[i])bits+=dist[i]*(dl[i]+DEX[i]);
  return bits;
+}
+// Re-estimate a few local cut positions on the ACTUAL final token stream,
+// rather than on the first model's discarded tokens. No parse is rerun and
+// no dictionary is reset. Strict actual bit improvement is required.
+function updateH(h,l,d,sign){
+ if(d){h.lit[257+LS[l]]+=sign;h.dist[DS[d]]+=sign;}else h.lit[l]+=sign;
+}
+function refineCuts(parts){
+ if(parts.length<2)return parts;
+ const states=parts.map(tokens=>{const h=histogram(tokens);return {tokens,h,cost:dynamicBits(h)};});
+ function move(a,b,amount,apply=false){
+   const x={lit:a.h.lit.slice(),dist:a.h.dist.slice()},y={lit:b.h.lit.slice(),dist:b.h.dist.slice()};
+   if(amount<0){
+     const z=a.tokens.lens.length;
+     for(let i=z+amount;i<z;i++){const l=a.tokens.lens[i],d=a.tokens.dists[i];updateH(x,l,d,-1);updateH(y,l,d,1);}
+   }else{
+     for(let i=0;i<amount;i++){const l=b.tokens.lens[i],d=b.tokens.dists[i];updateH(x,l,d,1);updateH(y,l,d,-1);}
+   }
+   const c=dynamicBits(x),d=dynamicBits(y),cost=c+d;
+   if(apply){
+     if(amount<0){
+       for(const prop of ['lens','dists'])b.tokens[prop]=a.tokens[prop].splice(a.tokens[prop].length+amount).concat(b.tokens[prop]);
+     }else{
+       for(const prop of ['lens','dists'])a.tokens[prop]=a.tokens[prop].concat(b.tokens[prop].splice(0,amount));
+     }
+     a.h=x;b.h=y;a.cost=c;b.cost=d;
+   }
+   return cost;
+ }
+ for(let i=0;i+1<states.length;i++){
+   const a=states[i],b=states[i+1],na=a.tokens.lens.length,nb=b.tokens.lens.length;
+   const h={lit:a.h.lit.slice(),dist:a.h.dist.slice()};
+   for(let k=0;k<286;k++)h.lit[k]+=b.h.lit[k];h.lit[256]--;
+   for(let k=0;k<30;k++)h.dist[k]+=b.h.dist[k];
+   const merged=dynamicBits(h);
+   let best=a.cost+b.cost,shift=0;
+   if(merged<best){
+     for(const prop of ['lens','dists'])a.tokens[prop]=a.tokens[prop].concat(b.tokens[prop]);
+     a.h=h;a.cost=merged;states.splice(i+1,1);i--;continue;
+   }
+   // Fixed current code lengths cheaply suggest the best local shift.
+   // Rebuild trees only at the best directional offsets, then accept a
+   // cut shift solely on its actual dynamic bit cost. The model cannot
+   // outrun the exact measured objective.
+   const al=lengths(a.h.lit,15),ad=lengths(a.h.dist,15),bl=lengths(b.h.lit,15),bd=lengths(b.h.dist,15);
+   function tokenPrice(l,d,lt,dt){
+     if(!d)return lt[l]||15;
+     return (lt[257+LS[l]]||15)+(dt[DS[d]]||15);
+   }
+   for(const sign of [-1,1]){
+     const max=Math.min(512,Math.floor(Math.min(na,nb)/4),sign<0?na-16:nb-16);
+     const from=sign<0?a.tokens:b.tokens;
+     let sum=0,gain=0,off=0;
+     for(let k=1;k<=max;k++){
+       let ix=sign<0?na-k:k-1,l=from.lens[ix],d=from.dists[ix];
+       let diff=tokenPrice(l,d,al,ad)-tokenPrice(l,d,bl,bd);
+       sum-=sign*diff;
+       if(sum>gain){gain=sum;off=sign*k;}
+     }
+     if(off){const cost=move(a,b,off);if(cost<best){best=cost;shift=off;}}
+   }
+   if(shift)move(a,b,shift,true);
+ }
+ return states.map(x=>x.tokens);
 }
 function findCuts(tokens){
  const n=tokens.lens.length;if(n<180)return [n];
@@ -173,7 +290,7 @@ function dynamicWriteSplit(w,tokens,final,cuts=findCuts(tokens)){
 // Match cache is independent of coding costs: both DP passes reuse exactly the
 // same valid candidate edges. Longer-prefix chains avoid wasting work on
 // abundant short matches. All matching and parsing loops have fixed caps.
-const WIDTH=14;
+const WIDTH=15;
 const CAND=Array.from({length:259},(_,l)=>{
   const out=new Set();function add(k){if(k>=3&&k<=l)out.add(k);}
   add(l);add(l-1);add(l-2);
@@ -264,7 +381,7 @@ function cacheMatches(raw,start,end,tokens,ws){
          if(l>ll[at+k]){dl[at+k]=d;ll[at+k]=l;}return;
        }
      }
-     if(count<WIDTH){dl[at+count]=d;ll[at+count]=l;count++;}
+     if(count<14){dl[at+count]=d;ll[at+count]=l;count++;}
    }
    if(p>=0&&max>=3){
      const d=known[p];if(d)add(d,lcp(i,i-d,max,remain[p]));
@@ -280,6 +397,66 @@ function cacheMatches(raw,start,end,tokens,ws){
    }
    if(p>=0)cnt[p]=count;
  }
+ // Exact suffix-neighbor search in selected distance-symbol windows.
+ // For any interval of candidate prior positions, the lexicographic
+ // predecessor or successor has the longest common prefix. Maintain
+ // that interval in a hierarchical bitset indexed by suffix-array rank.
+ // Select at most one class with strong observed cheaper-than-nearer
+ // inversions; all existing candidates remain available.
+ const hist=histogram(tokens).dist,tree=lengths(hist,15),candidates=[];
+ let maxNear=0;
+ for(let k=0;k<30;k++){
+   const cost=(tree[k]||10)+DEX[k];
+   if(hist[k]>=16&&maxNear-cost>=2) candidates.push([k,hist[k]*(maxNear-cost)]);
+   if(hist[k]>=16)maxNear=Math.max(maxNear,cost);
+ }
+ candidates.sort((a,b)=>b[1]-a[1]||a[0]-b[0]);
+ if(candidates.length){
+   const rank=arena(ws,'classRank',Int32Array,n);
+   for(let i=0;i<n;i++)rank[sa[i]]=i;
+   const bits=[];for(let m=n;m>1;){m=Math.ceil(m/32);bits.push(new Uint32Array(m));}
+   function set(pos,add){
+     for(const a of bits){const word=pos>>>5,mask=1<<(pos&31),before=a[word];
+       const after=add?before|mask:before&~mask;a[word]=after;
+       if((before===0)===(after===0))break;pos=word;
+     }
+   }
+   function lower(pos,lev=0){
+     if(pos<0||lev>=bits.length)return -1;
+     const a=bits[lev],word=pos>>>5;
+     const mask=a[word]&((-1) >>> (31-(pos&31)));
+     if(mask)return word*32+31-Math.clz32(mask);
+     const next=lower(word-1,lev+1);return next<0?-1:next*32+31-Math.clz32(a[next]);
+   }
+   function upper(pos,lev=0){
+     if(lev>=bits.length||pos>=bits[lev].length*32)return -1;
+     const a=bits[lev],word=pos>>>5,mask=a[word]&(-1<<(pos&31));
+     if(mask)return word*32+31-Math.clz32(mask&-mask);
+     const next=upper(word+1,lev+1);return next<0?-1:next*32+31-Math.clz32(a[next]&-a[next]);
+   }
+   for(const [k] of candidates.slice(0,1)){
+     for(const a of bits)a.fill(0);
+     const lo=DB[k],hi=k===29?32768:DB[k+1]-1;
+     for(let i=lo;i<n;i++){
+       set(rank[i-lo],true);if(i>hi)set(rank[i-hi-1],false);
+       if(i<offset||n-i<3||runs[i]===258&&i&&b[i]===b[i-1])continue;
+       const p=i-offset,at=p*WIDTH,count=cnt[p],max=Math.min(258,n-i),r=rank[i];
+       // Avoid LCP queries unless a 3-byte match is possible; all available
+       // exact candidates for the class are collapsed by longest length.
+       let dist=0,len=2;
+       for(const j of [lower(r-1),upper(r+1)])if(j>=0){
+         const x=sa[j];if(b[i]===b[x]&&b[i+1]===b[x+1]&&b[i+2]===b[x+2]){
+           const l=lcp(i,x,max,3);if(l>len){len=l;dist=i-x;}
+         }
+       }
+       if(!dist)continue;
+       let slot=count;
+       for(let a=0;a<count;a++)if(DS[dl[at+a]]===k){slot=a;break;}
+       if(slot<count&&ll[at+slot]>=len)continue;
+       dl[at+slot]=dist;ll[at+slot]=len;if(slot===count)cnt[p]++;
+     }
+   }
+ }
  return {size,b,offset,dl,ll,cnt};
 }
 function parseCached(cache,tokens,soft,start=0,end=cache.size){
@@ -287,16 +464,22 @@ function parseCached(cache,tokens,soft,start=0,end=cache.size){
  const h=histogram(tokens),lt=lengths(h.lit,15),dt=lengths(h.dist,15);
  const litCost=new Float32Array(256),lenCost=new Float32Array(259),disCost=new Float32Array(32769);
  const ltotal=h.lit.reduce((a,b)=>a+b,0)+143,dtotal=h.dist.reduce((a,b)=>a+b,0)+15;
- const cost=(f,len,total,miss)=>soft?(Math.log2(total/(f+.5))*.70+(len||miss)*.30):(len||miss);
+ // Tight local code-cost model: once a statistically distinct block has
+ // its own Huffman tree, known symbols get their actual encoded bit length.
+ // A novel symbol is charged a count-derived estimated code length rather
+ // than receiving the arbitrary global missing-symbol prior.
+ const cost=(f,len,total,miss)=>soft===2?(f?len:Math.min(15,Math.ceil(Math.log2(total+1))+2)):
+   soft?(Math.log2(total/(f+.5))*.70+(len||miss)*.30):(len||miss);
  for(let i=0;i<256;i++)litCost[i]=cost(h.lit[i],lt[i],ltotal,13);
  for(let l=3;l<=258;l++){const k=LS[l];lenCost[l]=cost(h.lit[257+k],lt[257+k],ltotal,13)+LEX[k];}
- for(let d=1;d<=32768;d++){const k=DS[d];disCost[d]=cost(h.dist[k],dt[k],dtotal,10)+DEX[k];}
- const dp=new Float32Array(size+1),selL=new Uint16Array(size),selD=new Uint16Array(size);
+ const classCost=new Float32Array(30);for(let k=0;k<30;k++)classCost[k]=cost(h.dist[k],dt[k],dtotal,10)+DEX[k];for(let d=1;d<=32768;d++)disCost[d]=classCost[DS[d]];
+ const dp=new Float32Array(size+1),selL=new Uint16Array(size),selD=new Uint16Array(size),seenLength=new Int32Array(259),seenCost=new Float32Array(259);
  for(let p=size-1;p>=0;p--){
    let best=litCost[b[p+start+offset]]+dp[p+1],bestL=1,bestD=0;
    const q=p+start,at=q*WIDTH,n=cnt[q];
    for(let a=0;a<n;a++){
      const d=dl[at+a],l=Math.min(ll[at+a],size-p),dc=disCost[d],list=CAND[l];
+     if(seenLength[l]===p+1&&seenCost[l]<=dc)continue;seenLength[l]=p+1;seenCost[l]=dc;
      for(let j=0;j<list.length;j++){
        const k=list[j],v=dc+lenCost[k]+dp[p+k];
        if(v<best){best=v;bestL=k;bestD=d;}
@@ -310,6 +493,7 @@ function parseCached(cache,tokens,soft,start=0,end=cache.size){
 }
 export function optimize(raw,block=262144,reparseEnabled=true){
  const w=new Writer(raw.length*2+65536),workspace={};
+ let thirdBudget=Math.floor(raw.length*.50),localCodeBudget=Math.floor(raw.length*.10);
  for(let start=0;start<raw.length;start+=block){
    const end=Math.min(raw.length,start+block),finish=end===raw.length;
    const native=deflateRawSync(raw.subarray(start,end),{level:9,memLevel:8,dictionary:raw.subarray(Math.max(0,start-32768),start)});
@@ -322,15 +506,32 @@ export function optimize(raw,block=262144,reparseEnabled=true){
      // Refine costs separately for statistically distinct Huffman blocks.
      // Match cache edges can still refer to any earlier bytes; only their
      // ending is clamped to the current block boundary.
-     let prevToken=0,prevRaw=0;
+     let prevToken=0,prevRaw=0,finalParts=[];
      for(let k=0;k<cuts.length;k++){
        const endToken=cuts[k],part={lens:t1.lens.slice(prevToken,endToken),dists:t1.dists.slice(prevToken,endToken)};
        let endRaw=prevRaw;
        for(let i=0;i<part.lens.length;i++)endRaw+=part.dists[i]?part.lens[i]:1;
        const t2=parseCached(cache,part,true,prevRaw,endRaw);
-       dynamicWrite(c,t2,k===cuts.length-1);
+       let chosen=t2;const n=endRaw-prevRaw,oldBits=dynamicBits(histogram(part)),bits=dynamicBits(histogram(t2));
+       // Another model iteration only where the first local model materially
+       // changed actual cost; raw positions have a deterministic whole-image cap.
+       if(n<=thirdBudget&&bits+Math.max(128,oldBits*.01)<oldBits){
+         thirdBudget-=n;const t3=parseCached(cache,t2,true,prevRaw,endRaw);
+         if(dynamicBits(histogram(t3))<bits)chosen=t3;
+       }
+       // Keep the complete V13 selection available. A budgeted local code
+       // pass can enter only as a smaller actual dynamic block, independent
+       // of its estimated objective. Work is bounded by raw positions.
+       if(n<=localCodeBudget&&part.lens.length>=60&&bits<=oldBits){
+         localCodeBudget-=n;
+         const candidate=parseCached(cache,chosen,2,prevRaw,endRaw);
+         if(dynamicBits(histogram(candidate))<dynamicBits(histogram(chosen)))chosen=candidate;
+       }
+       finalParts.push(chosen);
        prevToken=endToken;prevRaw=endRaw;
      }
+     const relaxed=refineCuts(finalParts);
+     for(let k=0;k<relaxed.length;k++)dynamicWrite(c,relaxed[k],k===relaxed.length-1);
    }
    // Append the smallest bit-exact stream block, native fallback included.
    let best=native;if(a.result().length<best.length)best=a.result();if(reparseEnabled&&b.result().length<best.length)best=b.result();if(reparseEnabled&&c.result().length<best.length)best=c.result();
