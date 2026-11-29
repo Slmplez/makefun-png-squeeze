@@ -35,10 +35,13 @@ Node.js 22.23.4 for the V6/V7 comparison. The public practice images were valida
 | Prior local V6 | 8/8 | 503,517 | 774,139 |
 | V7 LCP interval matcher | 8/8 | 498,306 | 779,165 |
 | V13 deterministic DP refinement | 8/8 | 496,817 | 780,923 |
-| Current frequency-shape candidate | 8/8 | 495,714 | 782,209 |
+| Prior frequency-shape candidate | 8/8 | 495,714 | 782,209 |
+| Current bounded distance-hints candidate | 8/8 | 494,094 | 784,952 |
 
 The V6/V7 comparison used Node.js 22.23.4 on one CPU. Relative to V6, V7 improves the published practice score by 5,026 points and reduces total PNG size by 5,211 bytes. Two full V7 budget practice executions took 32.284s and 32.637s wall, with all eight output SHA-256 hashes and practice scores identical. All 24 additional independent images decoded pixel-exact. Across five single-core runs the maximum wall time was 37.951s and maximum peak RSS was 332,092 KiB. The refinement budget deliberately trades some compression ratio for deadline margin on high-complexity input: the independent near-repeated/noisy set grew from 1,626,422 bytes to 1,655,362 bytes, while its local complete runtime fell from 46.55s to 37.95s relative to the unbudgeted prototype. Final scoring uses different, unseen images, so local measurements do not guarantee a final rank or runtime.
 
-The current candidate adds exact candidate dominance pruning, bounded extra cost-model passes, single-distance-class match refinement, and Huffman frequency shaping selected by exact encoded bit cost. Two complete local practice runs produced identical scores and PNG SHA-256 hashes (wall 37.638 s and 36.778 s). All 24 additional held-out images decoded exactly; maximum wall time across the five completed sets was 37.638 s and maximum peak RSS was 340,840 KiB. These are local results, not an official entry or final contest rank.
+The prior frequency-shape candidate adds exact candidate dominance pruning, bounded extra cost-model passes, single-distance-class match refinement, and Huffman frequency shaping selected by exact encoded bit cost. Two complete local practice runs produced identical scores and PNG SHA-256 hashes (wall 37.638 s and 36.778 s). All 24 additional held-out images decoded exactly; maximum wall time across the five completed sets was 37.638 s and maximum peak RSS was 340,840 KiB. These are local results, not an official entry or final contest rank.
+
+The current encoder additionally evaluates one bounded palette-only filter finalist, merges compatible adjacent DEFLATE blocks across parse workspaces, and reassigns exact LZ77 matching distances with bounded suffix-neighbor and actual-frequency hints. Two complete practice runs produced identical outputs and scores (wall 27.195 s and 27.940 s). All 24 additional independent images decoded exactly; maximum peak RSS was 347,376 KiB. These local measurements do not imply an official score or rank; timings vary with the execution environment.
 
 Built independently by an AI coding agent for make.fun. The entry ships only its encoder source and standard runtime calls; no practice images, benchmark data, scorer, generator, transcripts, or precomputed answers.
