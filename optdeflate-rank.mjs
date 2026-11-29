@@ -1,5 +1,5 @@
 // Cost-aware bounded LZ77 reparse and canonical dynamic Huffman coding for RFC1951.
-import {deflateRawSync,inflateSync} from 'node:zlib';
+import {deflateRawSync,inflateRawSync,inflateSync} from 'node:zlib';
 import {Writer,Reader,dynamic,FIXED_L,FIXED_D,LEX,DEX,CO,rev,adler,appendBlocks} from './deflate.mjs';
 const LB=[3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258];
 const DB=[1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577];
@@ -411,8 +411,9 @@ function cacheMatches(raw,start,end,tokens,ws){
    if(hist[k]>=16)maxNear=Math.max(maxNear,cost);
  }
  candidates.sort((a,b)=>b[1]-a[1]||a[0]-b[0]);
+ let inverse=null;
  if(candidates.length){
-   const rank=arena(ws,'classRank',Int32Array,n);
+   const rank=arena(ws,'classRank',Int32Array,n);inverse=rank;
    for(let i=0;i<n;i++)rank[sa[i]]=i;
    const bits=[];for(let m=n;m>1;){m=Math.ceil(m/32);bits.push(new Uint32Array(m));}
    function set(pos,add){
@@ -457,7 +458,7 @@ function cacheMatches(raw,start,end,tokens,ws){
      }
    }
  }
- return {size,b,offset,dl,ll,cnt};
+ return {size,b,offset,dl,ll,cnt,sa,levels,inverse};
 }
 function parseCached(cache,tokens,soft,start=0,end=cache.size){
  const {b,offset,dl,ll,cnt}=cache,size=end-start;
@@ -491,8 +492,149 @@ function parseCached(cache,tokens,soft,start=0,end=cache.size){
  for(let p=0;p<size;){const l=selL[p],d=selD[p];lens.push(d?l:b[p+start+offset]);dists.push(d);p+=l;}
  return {lens,dists};
 }
+// Reuse the existing suffix order only for the chosen LZ tokens. A
+// fixed-length match may use a cheaper actual distance code without
+// changing any decoded byte, token position, or length. This searches
+// at most 32 adjacent suffixes on each side; exact prefix ranks and the
+// 32KiB preceding dictionary validate every candidate.
+function reassignDistanceBlocks(stream,cache,ws){
+ const {sa,levels,b,offset,size}=cache;
+ let rank=cache.inverse;
+ if(!rank){rank=arena(ws,'classRank',Int32Array,b.length);for(let i=0;i<sa.length;i++)rank[sa[i]]=i;}
+ const r=new Reader(stream),w=new Writer(stream.length+8);let final,pos=0,changed=false,budget=2*size;
+ do{
+   const begin=r.pos;final=r.read(1);const type=r.read(2);
+   if(type===0)return stream;
+   if(type!==1&&type!==2)throw Error('reserved block');
+   const [l,d]=type===1?[FIXED_L,FIXED_D]:dynamic(r),costs=new Float32Array(30);costs.fill(Infinity);
+   let min=Infinity;
+   for(const v of d.t){const k=v>>>4,n=v&15;if(n&&k<30){const c=n+DEX[k];costs[k]=c;min=Math.min(min,c);}}
+   const tokens={lens:[],dists:[]};let adjusted=false;
+   for(;;){const s=r.symbol(l);if(s===256)break;
+     if(s<256){tokens.lens.push(s);tokens.dists.push(0);pos++;continue;}
+     const len=LB[s-257]+r.read(LEX[s-257]),k=r.symbol(d),dist=DB[k]+r.read(DEX[k]),old=costs[k];let best=old,bestD=dist;
+     const lev=Math.floor(Math.log2(len)),step=1<<lev,i=offset+pos;
+     if(old>min&&budget>0&&lev<levels.length&&i+len<=b.length){
+       const rr=rank[i],cl=levels[lev],p1=cl[i],p2=cl[i+len-step];
+       for(let side=0;side<2&&budget>0;side++)for(let j=1;j<=32&&budget>0;j++){
+         const q=rr+(side?j:-j);if(q<0||q>=sa.length)break;budget--;
+         const x=sa[q];if(x+len>b.length||cl[x]!==p1||cl[x+len-step]!==p2)break;
+         const nd=i-x;if(nd<1||nd>32768)continue;const c=costs[DS[nd]];
+         if(c<best||(c===best&&best<old&&nd<bestD)){best=c;bestD=nd;}
+       }
+     }
+     if(bestD!==dist)adjusted=true;
+     tokens.lens.push(len);tokens.dists.push(bestD);pos+=len;
+   }
+   const bitEnd=r.pos,oldBits=bitEnd-begin;
+   if(adjusted){const h=histogram(tokens),bits=selectTree(h.lit,h.dist).bits;
+     if(bits<oldBits){const before=w.pos;dynamicWrite(w,tokens,final);if(w.pos-before!==bits)throw Error('distance recode bit cost');changed=true;continue;}
+   }
+   w.write(final?1:0,1);w.write(type,2);w.append(stream,begin+3,bitEnd);
+ }while(!final);
+ if(pos!==size)throw Error('distance recode raw size');
+ return changed?w.result():stream;
+}
+// After the adjacent-rank pass, test the block's own recurring concrete
+// displacements on its selected tokens. Equal prefixes need not be near
+// one another in suffix order. A fixed top-eight shortlist (frequency ×
+// code-cost advantage) and exact rank equality give cheap direct probes.
+function reassignRecurringDistances(stream,cache){
+ const {levels,b,offset,size}=cache,r=new Reader(stream),w=new Writer(stream.length+8);let final,pos=0,changed=false,budget=2*size;
+ do{
+   const begin=r.pos,start=pos;final=r.read(1);const type=r.read(2);
+   if(type===0)return stream;
+   if(type!==1&&type!==2)throw Error('reserved block');
+   const [l,d]=type===1?[FIXED_L,FIXED_D]:dynamic(r),costs=new Float32Array(30);costs.fill(Infinity);
+   let max=0,min=Infinity;
+   for(const v of d.t){const k=v>>>4,n=v&15;if(n&&k<30){const c=n+DEX[k];costs[k]=c;min=Math.min(min,c);max=Math.max(max,c);}}
+   const tokens={lens:[],dists:[]},freq=new Map();
+   for(;;){const s=r.symbol(l);if(s===256)break;
+     if(s<256){tokens.lens.push(s);tokens.dists.push(0);pos++;continue;}
+     const len=LB[s-257]+r.read(LEX[s-257]),k=r.symbol(d),dist=DB[k]+r.read(DEX[k]);
+     tokens.lens.push(len);tokens.dists.push(dist);pos+=len;freq.set(dist,(freq.get(dist)||0)+1);
+   }
+   const hints=[];
+   for(const [dist,count] of freq){const score=count*Math.max(1,max-costs[DS[dist]]);let j=hints.length;
+     while(j>0&&(score>hints[j-1][1]||score===hints[j-1][1]&&dist<hints[j-1][0]))j--;
+     if(j<8){hints.splice(j,0,[dist,score]);if(hints.length>8)hints.pop();}
+   }
+   let p=start,adjusted=false;
+   for(let t=0;t<tokens.lens.length;t++){
+     const len=tokens.lens[t],dist=tokens.dists[t];if(!dist){p++;continue;}
+     const i=offset+p,lev=Math.floor(Math.log2(len)),step=1<<lev;let best=costs[DS[dist]],bestD=dist;
+     if(best>min&&lev<levels.length&&i+len<=b.length&&budget>0){
+       const cl=levels[lev],p1=cl[i],p2=cl[i+len-step];
+       for(const [nd] of hints){if(budget<=0)break;const cost=costs[DS[nd]];if(nd>i||cost>=best)continue;budget--;
+         const j=i-nd;if(cl[j]===p1&&cl[j+len-step]===p2){best=cost;bestD=nd;}
+       }
+     }
+     if(bestD!==dist){tokens.dists[t]=bestD;adjusted=true;}p+=len;
+   }
+   if(p!==pos)throw Error('distance hint raw size');
+   const bitEnd=r.pos;
+   if(adjusted){const h=histogram(tokens),bits=selectTree(h.lit,h.dist).bits;
+     if(bits<bitEnd-begin){const before=w.pos;dynamicWrite(w,tokens,final);if(w.pos-before!==bits)throw Error('distance hint bit cost');changed=true;continue;}
+   }
+   w.write(final?1:0,1);w.write(type,2);w.append(stream,begin+3,bitEnd);
+ }while(!final);
+ if(pos!==size)throw Error('distance hint workspace size');return changed?w.result():stream;
+}
+// A parse workspace is a memory bound, not a DEFLATE dictionary boundary.
+// Recode only profitable pairs across its artificial block cut. The exact
+// literal/length/distance sequence is unchanged; no match is rewritten.
+// Scan compressed output using bounded histograms, then materialize tokens
+// only for a chosen merged span of at most two raw workspaces.
+function mergeWorkspaceBoundaries(stream,block){
+ const r=new Reader(stream),original=[],parts=[];let final,pos=0;
+ do{
+   const begin=r.pos,start=pos;final=r.read(1);const type=r.read(2);
+   // Stored blocks require absolute byte alignment; retain the already
+   // valid original stream instead of recoding a mixed stored stream.
+   if(type===0)return stream;
+   if(type!==1&&type!==2)throw Error('reserved block');
+   const [l,d]=type===1?[FIXED_L,FIXED_D]:dynamic(r),lit=new Uint32Array(286),dist=new Uint32Array(30);
+   for(;;){const s=r.symbol(l);if(s>285)throw Error('length');lit[s]++;
+     if(s===256)break;if(s<256){pos++;continue;}
+     pos+=LB[s-257]+r.read(LEX[s-257]);const k=r.symbol(d);if(k>29)throw Error('distance');dist[k]++;r.pos+=DEX[k];
+   }
+   if(r.pos>stream.length*8)throw Error('short block');
+   const first=original.length,last=first,end=pos,bitEnd=r.pos,bits=bitEnd-begin;
+   const item={first,last,begin,bitEnd,start,end,type,lit,dist,bits};original.push(item);parts.push(item);
+ }while(!final);
+ let merged=false;
+ for(let i=0;i+1<parts.length;i++){
+   const a=parts[i],b=parts[i+1];
+   if(a.end%block!==0||b.end-a.start>2*block)continue;
+   const lit=a.lit.map((v,k)=>v+b.lit[k]),dist=a.dist.map((v,k)=>v+b.dist[k]);lit[256]--;
+   const bits=selectTree(lit,dist).bits;if(bits>=a.bits+b.bits)continue;
+   parts[i]={first:a.first,last:b.last,start:a.start,end:b.end,type:2,lit,dist,bits};parts.splice(i+1,1);merged=true;i--;
+ }
+ if(!merged)return stream;
+ const w=new Writer(stream.length+8);
+ for(let i=0;i<parts.length;i++){
+   const a=parts[i],last=i===parts.length-1;
+   if(a.first===a.last){
+     // For Huffman blocks only, payload bits are independent of absolute
+     // bit offset. Preserve all untouched trees/tokens, changing BFINAL only.
+     w.write(last?1:0,1);w.write(a.type,2);w.append(stream,a.begin+3,a.bitEnd);continue;
+   }
+   const tokens={lens:[],dists:[]};
+   for(let j=a.first;j<=a.last;j++){
+     const b=original[j];r.pos=b.begin+3;
+     const [l,d]=b.type===1?[FIXED_L,FIXED_D]:dynamic(r);
+     for(;;){const s=r.symbol(l);if(s===256)break;
+       if(s<256){tokens.lens.push(s);tokens.dists.push(0);continue;}
+       const n=LB[s-257]+r.read(LEX[s-257]),k=r.symbol(d),dist=DB[k]+r.read(DEX[k]);tokens.lens.push(n);tokens.dists.push(dist);
+     }
+     if(r.pos!==b.bitEnd)throw Error('block boundary');
+   }
+   const before=w.pos;dynamicWrite(w,tokens,last);if(w.pos-before!==a.bits)throw Error('merged bit cost');
+ }
+ return w.result();
+}
 export function optimize(raw,block=262144,reparseEnabled=true){
- const w=new Writer(raw.length*2+65536),workspace={};
+ const w=new Writer(raw.length*2+65536),workspace={};let altW=null,hintW=null;
  let thirdBudget=Math.floor(raw.length*.50),localCodeBudget=Math.floor(raw.length*.10);
  for(let start=0;start<raw.length;start+=block){
    const end=Math.min(raw.length,start+block),finish=end===raw.length;
@@ -500,8 +642,9 @@ export function optimize(raw,block=262144,reparseEnabled=true){
    const tokens=parseTokens(native);
    const a=new Writer((end-start)*2+4096);dynamicWrite(a,tokens,true);
    const b=new Writer((end-start)*2+4096),c=new Writer((end-start)*2+4096);
+   let cache=null;
    if(reparseEnabled){
-     const cache=cacheMatches(raw,start,end,tokens,workspace);
+     cache=cacheMatches(raw,start,end,tokens,workspace);
      const t1=parseCached(cache,tokens,false),cuts=findCuts(t1);dynamicWriteSplit(b,t1,true,cuts);
      // Refine costs separately for statistically distinct Huffman blocks.
      // Match cache edges can still refer to any earlier bytes; only their
@@ -535,10 +678,36 @@ export function optimize(raw,block=262144,reparseEnabled=true){
    }
    // Append the smallest bit-exact stream block, native fallback included.
    let best=native;if(a.result().length<best.length)best=a.result();if(reparseEnabled&&b.result().length<best.length)best=b.result();if(reparseEnabled&&c.result().length<best.length)best=c.result();
+   let alternate=best;
+   if(cache)try{
+     const trial=reassignDistanceBlocks(best,cache,workspace);
+     if(trial.length<best.length&&inflateRawSync(trial,{dictionary:raw.subarray(Math.max(0,start-32768),start)}).equals(raw.subarray(start,end)))alternate=trial;
+   }catch{}
+   let hinted=alternate;
+   if(cache)try{
+     const trial=reassignRecurringDistances(alternate,cache);
+     if(trial.length<alternate.length&&inflateRawSync(trial,{dictionary:raw.subarray(Math.max(0,start-32768),start)}).equals(raw.subarray(start,end)))hinted=trial;
+   }catch{}
+   // Preserve both previous whole paths (including their eventual merges).
+   // Materialize a third path lazily only when the recurring hints improve.
+   if(alternate!==best&&!altW){altW=new Writer(raw.length*2+65536);altW.append(w.result(),0,w.pos);}
+   if(hinted!==alternate&&!hintW){const prefix=altW||w;hintW=new Writer(raw.length*2+65536);hintW.append(prefix.result(),0,prefix.pos);}
    appendBlocks(w,best,finish);
+   if(altW)appendBlocks(altW,alternate,finish);
+   if(hintW)appendBlocks(hintW,hinted,finish);
  }
  const tail=Buffer.alloc(4);tail.writeUInt32BE(adler(raw));
- const packed=Buffer.concat([Buffer.from([0x78,0xda]),w.result(),tail]);
- if(!inflateSync(packed).equals(raw))throw Error('invalid optimal parse');
+ const header=Buffer.from([0x78,0xda]);
+ function finishStream(stream){
+   try{
+     const merged=mergeWorkspaceBoundaries(stream,block);
+     if(merged.length<stream.length){const trial=Buffer.concat([header,merged,tail]);if(inflateSync(trial).equals(raw))return trial;}
+   }catch{}
+   const packed=Buffer.concat([header,stream,tail]);
+   if(!inflateSync(packed).equals(raw))throw Error('invalid optimal parse');return packed;
+ }
+ let packed=finishStream(w.result());
+ if(altW)try{const alternate=finishStream(altW.result());if(alternate.length<packed.length)packed=alternate;}catch{}
+ if(hintW)try{const hinted=finishStream(hintW.result());if(hinted.length<packed.length)packed=hinted;}catch{}
  return packed;
 }
