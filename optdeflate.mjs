@@ -233,13 +233,14 @@ function parseCached(cache,tokens,soft,start=0,end=cache.size){
  const cost=(f,len,total,miss)=>soft?(Math.log2(total/(f+.5))*.70+(len||miss)*.30):(len||miss);
  for(let i=0;i<256;i++)litCost[i]=cost(h.lit[i],lt[i],ltotal,13);
  for(let l=3;l<=258;l++){const k=LS[l];lenCost[l]=cost(h.lit[257+k],lt[257+k],ltotal,13)+LEX[k];}
- for(let d=1;d<=32768;d++){const k=DS[d];disCost[d]=cost(h.dist[k],dt[k],dtotal,10)+DEX[k];}
- const dp=new Float32Array(size+1),selL=new Uint16Array(size),selD=new Uint16Array(size);
+ const classCost=new Float32Array(30);for(let k=0;k<30;k++)classCost[k]=cost(h.dist[k],dt[k],dtotal,10)+DEX[k];for(let d=1;d<=32768;d++)disCost[d]=classCost[DS[d]];
+ const dp=new Float32Array(size+1),selL=new Uint16Array(size),selD=new Uint16Array(size),seenLength=new Int32Array(259),seenCost=new Float32Array(259);
  for(let p=size-1;p>=0;p--){
    let best=litCost[b[p+start+offset]]+dp[p+1],bestL=1,bestD=0;
    const q=p+start,at=q*WIDTH,n=cnt[q];
    for(let a=0;a<n;a++){
      const d=dl[at+a],l=Math.min(ll[at+a],size-p),dc=disCost[d],list=CAND[l];
+     if(seenLength[l]===p+1&&seenCost[l]<=dc)continue;seenLength[l]=p+1;seenCost[l]=dc;
      for(let j=0;j<list.length;j++){
        const k=list[j],v=dc+lenCost[k]+dp[p+k];
        if(v<best){best=v;bestL=k;bestD=d;}
@@ -256,7 +257,7 @@ export function optimize(raw,block=262144,reparseEnabled=true){
  // This inexpensive matcher is selected for higher-complexity streams.
  // Limit optional refinement to a deterministic fraction of input bytes;
  // exact native and first-pass encodings always remain available.
- let refinementBudget=Math.floor(raw.length*.30);
+ let refinementBudget=Math.floor(raw.length*.45);
  for(let start=0;start<raw.length;start+=block){
    const end=Math.min(raw.length,start+block),finish=end===raw.length;
    const native=deflateRawSync(raw.subarray(start,end),{level:9,memLevel:8,dictionary:raw.subarray(Math.max(0,start-32768),start)});
