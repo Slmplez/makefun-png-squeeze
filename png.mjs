@@ -301,15 +301,34 @@ export function encode(input){
    }
  }
  if(bestRaw&&bestSize<bestRaw.length*.80){
+   const originalMode=bestMode,originalRaw=bestRaw;
+   // Fast level-4 shortlist may underrank an all-None indexed stream:
+   // reassess this already-available filter bank at the final native level.
+   // Only low-entropy, bounded-size palettes with an actually mixed selected
+   // filter path are eligible. At most one extra rank parse is permitted,
+   // and both original and alternate complete streams remain eligible.
+   let alternate=null;
+   if(originalMode.type===3&&originalRaw.length<=1048576&&bestSize/originalRaw.length<.075){
+     const bank=champions.find(x=>x.mode===originalMode)?.bank;
+     if(bank){let mixed=false;const t=originalRaw[0];
+       for(let p=bank.rowSize;p<originalRaw.length;p+=bank.rowSize)if(originalRaw[p]!==t){mixed=true;break;}
+       if(mixed){
+         const none=bank.bank[0],native=deflateSync(none,{level:9,memLevel:8});
+         if(overhead(originalMode)+native.length<bestSize)alternate={raw:none,native};
+       }
+     }
+   }
    try{
-     // Low-entropy streams benefit from longer-prefix match search; retain
-     // the bounded cheaper matcher for noisier streams and pressure margin.
-     const ratio=bestSize/bestRaw.length;
-     const strategy=ratio<.075||(bestMode.type===0&&ratio<.18)?optimizeRank:optimize;
-     const stream=strategy(bestRaw,262144,true);
-     keep(bestMode,bestRaw,stream);
+     const ratio=bestSize/originalRaw.length;
+     const strategy=ratio<.075||(originalMode.type===0&&ratio<.18)?optimizeRank:optimize;
+     const stream=strategy(originalRaw,262144,true);
+     keep(originalMode,originalRaw,stream);
    }catch{
      // The selected native stream remains exact and valid.
+   }
+   if(alternate){
+     keep(originalMode,alternate.raw,alternate.native);
+     try{keep(originalMode,alternate.raw,optimizeRank(alternate.raw,262144,true));}catch{}
    }
  }
  return bestStream?pack(w,h,bestMode,bestStream):input;
